@@ -111,7 +111,10 @@ class Discovarr:
         self.overseerr_default_sonarr_quality_profile_id = None
         # self.trakt_access_token = None # Access token might be managed via OAuth flow
         self.auto_media_save = None
-        self.system_prompt = None 
+        self.system_prompt = None
+        self.original_language_filter = None
+        self.new_release_window_days = None
+        self.auto_add_to_radarr = None
 
         self.enabled_providers: Dict[str, List[str]] = {
             "library": [],
@@ -161,6 +164,9 @@ class Discovarr:
         self.request_only = self.settings.get("app", "request_only")
         self.default_prompt = self.settings.get("app", "default_prompt")
         self.auto_media_save = self.settings.get("app", "auto_media_save")
+        self.original_language_filter = self.settings.get("app", "original_language_filter")
+        self.new_release_window_days = self.settings.get("app", "new_release_window_days")
+        self.auto_add_to_radarr = self.settings.get("app", "auto_add_to_radarr")
         self.plex_enabled = self.settings.get("plex", "enabled") # Load Plex enabled status
         self.plex_enable_media = self.settings.get("plex", "enable_media")
         self.plex_enable_history = self.settings.get("plex", "enable_history")
@@ -442,7 +448,107 @@ class Discovarr:
                 raise ValueError("Overseerr URL is required when Overseerr integration is enabled.")
             if not self.overseerr_api_key:
                 raise ValueError("Overseerr API key is required when Overseerr integration is enabled.")
-   
+
+    # --- Post-LLM candidate filter helpers (feature gates) ---
+    def _should_drop_for_language(self, tmdb_media_detail: Optional[Dict[str, Any]], title: str) -> bool:
+        """Return True if the candidate should be dropped based on app.original_language_filter.
+
+        Behavior:
+        - If the setting is empty/None, no filtering is applied.
+        - If tmdb_media_detail is missing (TMDB lookup failed), the candidate is kept
+          (we do not drop due to missing metadata).
+        - Otherwise, original_language must match (case-insensitive) the setting.
+        """
+        wanted = self.original_language_filter
+        if not wanted:
+            return False
+        if not tmdb_media_detail:
+            return False
+        actual = tmdb_media_detail.get("original_language")
+        if not actual:
+            return False
+        if str(actual).lower() != str(wanted).lower():
+            self.logger.info(
+                f"[filter] Dropping '{title}': original_language='{actual}' != filter='{wanted}'"
+            )
+            return True
+        return False
+
+    def _should_drop_for_release_window(self, release_date_val: Optional[str], title: str) -> bool:
+        """Return True if the candidate should be dropped based on app.new_release_window_days.
+
+        Behavior:
+        - If the setting is 0/None, no filtering is applied.
+        - If release_date_val is missing or unparseable, the candidate is kept
+          (we do not drop due to missing metadata).
+        - Otherwise, release_date must be within the last N days.
+        """
+        window_days = self.new_release_window_days
+        try:
+            window_days = int(window_days) if window_days is not None else 0
+        except (TypeError, ValueError):
+            return False
+        if window_days <= 0:
+            return False
+        if not release_date_val:
+            return False
+        try:
+            rd = datetime.strptime(str(release_date_val)[:10], "%Y-%m-%d")
+        except (TypeError, ValueError):
+            return False
+        cutoff = datetime.now() - timedelta(days=window_days)
+        if rd < cutoff:
+            self.logger.info(
+                f"[filter] Dropping '{title}': release_date={release_date_val} older than {window_days}d cutoff"
+            )
+            return True
+        return False
+
+    def _auto_add_to_radarr_if_enabled(self, title: str, media_type: str, tmdb_id: Optional[int]) -> None:
+        """Auto-add a newly-saved movie suggestion to Radarr, if configured.
+
+        Only fires when:
+        - app.auto_add_to_radarr is True
+        - app.auto_media_save is also True (the caller has already persisted)
+        - media_type == "movie"
+        - Radarr is enabled and initialized
+        - tmdb_id is present
+        Emits one info log per action and swallows errors (log-only) so that one
+        failed add does not abort the rest of the suggestion run.
+        """
+        if not self.auto_add_to_radarr:
+            return
+        if not self.auto_media_save:
+            return
+        if media_type != "movie":
+            return
+        if not tmdb_id:
+            return
+        if not (self.radarr_enabled and self.radarr):
+            self.logger.info(
+                f"[auto-add] Skipping '{title}': Radarr not enabled/initialized"
+            )
+            return
+        try:
+            response = self.radarr.add_media(
+                tmdb_id=int(tmdb_id),
+                quality_profile_id=self.radarr_default_quality_profile_id,
+                root_dir_path=self.radarr_root_dir_path or "/movies",
+                monitor=True,
+                search_for_movie=True,
+            )
+            radarr_id = None
+            if response and getattr(response, "success", False):
+                data = getattr(response, "data", None)
+                if isinstance(data, dict):
+                    radarr_id = data.get("id")
+                self.logger.info(f"[auto-add] {title} -> Radarr id={radarr_id}")
+            else:
+                msg = getattr(response, "message", "unknown error") if response else "no response"
+                self.logger.warning(f"[auto-add] {title} -> Radarr add failed: {msg}")
+        except Exception as e:
+            self.logger.error(f"[auto-add] {title} -> exception during Radarr add: {e}", exc_info=True)
+
     def get_prompt(self, limit: int, media_name: Optional[str] = None, template_string: Optional[str] = None) -> str:
         """
         Renders a prompt string using the LLMService.
@@ -565,6 +671,14 @@ class Discovarr:
 
                 release_date_val = tmdb_media_detail.get("release_date") if media_type == "movie" and tmdb_media_detail else (tmdb_media_detail.get("last_air_date") if tmdb_media_detail else None)
 
+                # --- Post-LLM candidate filters (applied BEFORE save to DB) ---
+                # 1. original_language_filter: drop candidates whose TMDB original_language doesn't match.
+                if self._should_drop_for_language(tmdb_media_detail, title):
+                    continue
+                # 2. new_release_window_days: drop candidates whose release_date is older than N days ago.
+                if self._should_drop_for_release_window(release_date_val, title):
+                    continue
+
                 # Search for existing media in database
                 existing_media = self.db.search_media(title) # This returns a list
                 if not existing_media:
@@ -590,10 +704,11 @@ class Discovarr:
                         "search_id": search_id,
                     }
                     # Save results if running an ad-hoc search with the Auto Media Save option selected or when running a saved search.
-                    if self.auto_media_save or search_id: 
+                    if self.auto_media_save or search_id:
                         media_id = self.db.create_media(media_data)
                         if media_id:
                             self.logger.info(f"Created new media entry for {title} with ID {media_id}")
+                            self._auto_add_to_radarr_if_enabled(title=title, media_type=media_type, tmdb_id=tmdb_id)
                         else:
                             self.logger.error(f"Failed to create media entry for {title}")
                 else:
