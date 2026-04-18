@@ -102,6 +102,20 @@ The original intent was to write a script to generate a prompt that gave me reco
 - Searches support various template variables like `{{media_name}}` `{{limit}}` `{{all_media}}` `{{favorites}}` that will be auto-populated at runtime. `{{media_name}}` is used to populate the Source column linking recommendations to the source title. Use the Preview button to preview the generated prompt before submitting. 
 - The Search button next to items in Watch History or Home will navigate to the Search page and auto-populate the `{{media_name}}` variable accordingly.
 
+## Suggestion Filters (Feature Gates)
+
+Three `app.*` settings let you shape the LLM output before results are saved to
+the database:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `app.original_language_filter` | `"en"` | Drops any suggestion whose TMDB `original_language` doesn't match this ISO 639-1 code. Leave empty / `None` to disable. Candidates with missing TMDB metadata are kept. |
+| `app.new_release_window_days` | `400` | Drops any suggestion whose `release_date` is older than `now - N days`. Set to `0` to disable. Undated / unparseable releases are kept. |
+| `app.auto_add_to_radarr` | `false` | After `auto_media_save` persists a movie, the new Radarr integration auto-adds it (`monitored=True`, `searchForMovie=True`). Only fires when `auto_media_save=true`, `radarr.enabled=true`, and the candidate is a movie. One log line per add: `[auto-add] {title} -> Radarr id={radarrId}`. |
+
+Both candidate filters run **after** the LLM response is received and **before**
+the suggestion is saved, so they do not cost extra tokens.
+
 ## Possible Roadmap
 - Integration with other AI providers like OpenAI, Claude, etc. 
     - Gemini was choosen due to their generous free tier. 
@@ -147,6 +161,9 @@ services:
 - APP_BACKUP_BEFORE_UPGRADE=True
 - APP_AUTO_MEDIA_SAVE=True
 - APP_SYSTEM_PROMPT="Your custom system prompt for Gemini"
+- APP_ORIGINAL_LANGUAGE_FILTER=en  # Drop LLM suggestions whose TMDB original_language != this ISO 639-1 code. Empty to disable.
+- APP_NEW_RELEASE_WINDOW_DAYS=400  # Drop suggestions whose release_date is older than N days ago. 0 to disable.
+- APP_AUTO_ADD_TO_RADARR=False     # If True, movies saved via auto_media_save are also auto-added to Radarr (monitored + search).
 
 # Client needs to know where the API is. This will be your host machine IP or hostname since the client is connecting from your browser
 - VITE_DISCOVARR_URL=http://192.168.0.100:8000/api

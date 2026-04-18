@@ -26,6 +26,9 @@ class SettingsService:
             "request_only": {"value": False, "type": SettingType.BOOLEAN, "description": "Sets the search_for_missing to False when requesting media from Radarr and Sonarr. This won't start a search just add the media."},
             "auto_media_save": {"value": True, "type": SettingType.BOOLEAN, "description": "Automatically save the results from a Search to the Discovarr Media table"},
             "system_prompt": {"value": "You are a movie recommendation assistant. Your job is to suggest movies to users based on their preferences and current context.", "type": SettingType.STRING, "description": "Default system prompt to guide the model's behavior."},
+            "original_language_filter": {"value": "en", "type": SettingType.STRING, "description": "If set, only keep LLM suggestions whose TMDB original_language matches this ISO 639-1 code (e.g. 'en'). Leave empty to disable."},
+            "new_release_window_days": {"value": 400, "type": SettingType.INTEGER, "description": "If > 0, drop LLM suggestions whose release_date is older than N days ago. Set to 0 to disable."},
+            "auto_add_to_radarr": {"value": False, "type": SettingType.BOOLEAN, "description": "After auto_media_save persists a movie suggestion, automatically add it to Radarr (monitored + search). Requires auto_media_save to also be True. TV/Sonarr is not affected."},
         },
         "tmdb": {
             "api_key": {"value": None, "type": SettingType.STRING, "description": "TMDB API Read Access Token", "required": True},
